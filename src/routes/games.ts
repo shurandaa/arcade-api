@@ -6,7 +6,7 @@ import { chooseAiShot } from '../ai.js';
 import { requireUser } from '../auth.js';
 import { games } from '../db.js';
 import type { AppDeps, AppEnv, GameDoc, LastShot, Seat } from '../types.js';
-import { seatOf, toGameSummary, toGameView } from '../view.js';
+import { loadAvatarVersions, seatOf, toGameSummary, toGameView } from '../view.js';
 import { createGameSchema, gameIdSchema, joinSchema, shotSchema, validate } from '../validation.js';
 
 const LIST_LIMIT = 50;
@@ -49,6 +49,17 @@ async function applyShot(db: Db, game: GameDoc, by: Seat, x: number, y: number):
 }
 
 export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rng }) {
+	const view = async (game: GameDoc, viewerId: ObjectId | undefined) =>
+		toGameView(game, viewerId, await loadAvatarVersions(db, [game]));
+
+	/** When it's the AI's turn, it fires right away. Returns the updated game and its shot. */
+	async function aiReply(game: GameDoc): Promise<{ game: GameDoc; shot: LastShot | null }> {
+		if (game.status !== 'active' || game.players[game.turn].kind !== 'ai') return { game, shot: null };
+		const aiSeat = game.turn;
+		const aim = chooseAiShot(game.players[(1 - aiSeat) as Seat].board, random);
+		return applyShot(db, game, aiSeat, aim.x, aim.y);
+	}
+
 	return (
 		new Hono<AppEnv>()
 			// Open games anyone can join, your own games, and recently finished games (which guests may view).
@@ -65,16 +76,17 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 						: Promise.resolve([]),
 					games(db).find({ status: 'finished' }).sort({ finishedAt: -1 }).limit(10).toArray()
 				]);
+				const avatars = await loadAvatarVersions(db, [...waiting, ...mine, ...finished]);
 				return c.json(
 					{
-						waiting: waiting.map((g) => toGameSummary(g, user?._id)),
-						mine: mine.map((g) => toGameSummary(g, user?._id)),
-						finished: finished.map((g) => toGameSummary(g, user?._id))
+						waiting: waiting.map((g) => toGameSummary(g, user?._id, avatars)),
+						mine: mine.map((g) => toGameSummary(g, user?._id, avatars)),
+						finished: finished.map((g) => toGameSummary(g, user?._id, avatars))
 					},
 					200
 				);
 			})
-			// Creates a game with both fleets placed at random. The creator takes seat 0 and fires first.
+			// Creates a game with both fleets placed at random. The creator takes seat 0; whoever joins fires first.
 			.post('/', requireUser, validate('json', createGameSchema), async (c) => {
 				const user = c.get('user');
 				const now = new Date();
@@ -85,7 +97,8 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 						{ kind: 'human', userId: user._id, displayName: user.displayName, board: createRandomBoard(random) },
 						{ kind: 'open', userId: null, displayName: null, board: createRandomBoard(random) }
 					],
-					turn: 0,
+					// Seat 1 (the player who joins) fires first: they are certainly online when the game starts.
+					turn: 1,
 					winner: null,
 					moves: 0,
 					lastShot: null,
@@ -95,7 +108,7 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 				};
 				await games(db).insertOne(game);
 				c.header('Location', `/api/games/${game._id.toHexString()}`);
-				return c.json({ game: toGameView(game, user._id) }, 201);
+				return c.json({ game: await view(game, user._id) }, 201);
 			})
 			.get('/:id', validate('param', gameIdSchema), async (c) => {
 				const user = c.get('user');
@@ -106,7 +119,7 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 						throw new HTTPException(403, { message: 'Only the two players can view this game until it ends' });
 					}
 				}
-				return c.json({ game: toGameView(game, user?._id) }, 200);
+				return c.json({ game: await view(game, user?._id) }, 200);
 			})
 			// Fills the open seat: yourself (`kind: "human"`), or the computer (`kind: "ai"`, creator only).
 			.post('/:id/players', requireUser, validate('param', gameIdSchema), validate('json', joinSchema), async (c) => {
@@ -143,7 +156,9 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 					{ returnDocument: 'after' }
 				);
 				if (!updated) throw new HTTPException(409, { message: 'Someone else joined this game first' });
-				return c.json({ game: toGameView(updated, user._id) }, 201);
+				// The joiner fires first, so an AI opponent takes its opening shot straight away.
+				const { game: started, shot: aiShot } = await aiReply(updated);
+				return c.json({ game: await view(started, user._id), aiShot }, 201);
 			})
 			// Fires at the opponent's board. In an AI game the computer answers in the same request.
 			.post('/:id/shots', requireUser, validate('param', gameIdSchema), validate('json', shotSchema), async (c) => {
@@ -163,16 +178,10 @@ export function gameRoutes({ db, random = Math.random }: AppDeps & { random?: Rn
 				const result = await applyShot(db, game, seat, x, y);
 				game = result.game;
 
-				let aiShot: LastShot | null = null;
-				if (game.status === 'active' && game.players[game.turn].kind === 'ai') {
-					const aiSeat = game.turn;
-					const aim = chooseAiShot(game.players[(1 - aiSeat) as Seat].board, random);
-					const reply = await applyShot(db, game, aiSeat, aim.x, aim.y);
-					game = reply.game;
-					aiShot = reply.shot;
-				}
+				const reply = await aiReply(result.game);
+				game = reply.game;
 
-				return c.json({ shot: result.shot, aiShot, game: toGameView(game, user._id) }, 201);
+				return c.json({ shot: result.shot, aiShot: reply.shot, game: await view(game, user._id) }, 201);
 			})
 	);
 }

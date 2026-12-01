@@ -60,3 +60,23 @@ export const joinSchema = z
 const coordinate = z.number().int().min(0).max(9);
 
 export const shotSchema = z.strictObject({ x: coordinate, y: coordinate });
+
+export const userIdSchema = z.object({
+	id: z.string().refine((value) => ObjectId.isValid(value) && value.length === 24, 'Not a valid user id')
+});
+
+export const profileSchema = z.strictObject({
+	displayName: z.string().trim().min(1, 'Display name cannot be empty').max(30, 'Display name must be at most 30 characters')
+});
+
+/** Uploads are re-encoded with sharp, so the type list only filters obvious mistakes early. */
+export const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+
+export const avatarSchema = z.object({
+	avatar: z
+		.instanceof(File, { message: 'Attach an image file named "avatar"' })
+		.refine((file) => file.size > 0, 'The image is empty')
+		.refine((file) => file.size <= AVATAR_MAX_BYTES, 'The image must be 2 MB or smaller')
+		.refine((file) => (AVATAR_TYPES as readonly string[]).includes(file.type), 'Use a PNG, JPEG, WebP, or GIF image')
+});

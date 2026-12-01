@@ -1,5 +1,5 @@
 import type { BattleshipBoard } from '@shurandaa/arcade-core';
-import type { Db, ObjectId } from 'mongodb';
+import type { Binary, Db, ObjectId } from 'mongodb';
 import type { Rng } from '@shurandaa/arcade-core';
 
 export interface UserDoc {
@@ -9,6 +9,14 @@ export interface UserDoc {
 	passwordHash: string;
 	displayName: string;
 	createdAt: Date;
+	/** A 128 × 128 WebP, re-encoded by the server. Left out of most queries by projection. */
+	avatar?: AvatarDoc | null;
+}
+
+export interface AvatarDoc {
+	data: Binary;
+	contentType: 'image/webp';
+	updatedAt: Date;
 }
 
 export interface SessionDoc {
@@ -66,6 +74,8 @@ export interface PublicUser {
 	email: string;
 	displayName: string;
 	createdAt: string;
+	/** Changes whenever the avatar changes, so URLs can be cached. `null` when there is no avatar. */
+	avatarVersion: number | null;
 }
 
 export interface AppDeps {

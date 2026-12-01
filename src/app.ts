@@ -5,6 +5,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import { loadSession } from './auth.js';
 import { authRoutes } from './routes/auth.js';
 import { gameRoutes } from './routes/games.js';
+import { userRoutes } from './routes/users.js';
 import type { AppDeps, AppEnv } from './types.js';
 
 export function createApp(deps: AppDeps & { log?: boolean }) {
@@ -17,6 +18,7 @@ export function createApp(deps: AppDeps & { log?: boolean }) {
 	app.use('/api/*', loadSession(deps.db));
 	app.route('/api/auth', authRoutes(deps));
 	app.route('/api/games', gameRoutes(deps));
+	app.route('/api/users', userRoutes(deps));
 
 	app.notFound((c) => c.json({ error: `No route for ${c.req.method} ${c.req.path}` }, 404));
 

@@ -13,7 +13,8 @@ export function toPublicUser(user: UserDoc): PublicUser {
 		id: user._id.toHexString(),
 		email: user.email,
 		displayName: user.displayName,
-		createdAt: user.createdAt.toISOString()
+		createdAt: user.createdAt.toISOString(),
+		avatarVersion: user.avatar?.updatedAt.getTime() ?? null
 	};
 }
 
@@ -39,7 +40,8 @@ export const loadSession = (db: Db) =>
 		const match = /^Bearer\s+(\S+)$/i.exec(header);
 		if (match) {
 			const session = await sessions(db).findOne({ tokenHash: hashToken(match[1]), expiresAt: { $gt: new Date() } });
-			const user = session && (await users(db).findOne({ _id: session.userId }));
+			// The avatar bytes aren't needed on every request, only its timestamp.
+			const user = session && (await users(db).findOne({ _id: session.userId }, { projection: { 'avatar.data': 0 } }));
 			if (session && user) {
 				c.set('session', session);
 				c.set('user', user);

@@ -1,6 +1,7 @@
 import { createSeededRng, shipCells, type BattleshipBoard } from '@shurandaa/arcade-core';
 import { MongoClient, ObjectId, type Db } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import sharp from 'sharp';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { ensureIndexes, games } from '../src/db.js';
@@ -110,6 +111,70 @@ describe('auth', () => {
 	});
 });
 
+const png = (color: string) =>
+	sharp({ create: { width: 300, height: 200, channels: 3, background: color } })
+		.png()
+		.toBuffer();
+
+const uploadAvatar = (token: string, data: Uint8Array, type = 'image/png') => {
+	const form = new FormData();
+	form.append('avatar', new File([data], 'me.png', { type }));
+	return app.request('/api/users/me/avatar', {
+		method: 'PUT',
+		headers: { authorization: `Bearer ${token}` },
+		body: form
+	}) as Promise<JsonResponse>;
+};
+
+describe('profile and avatars', () => {
+	it('uploads an avatar, serves it as a 128px WebP, and removes it', async () => {
+		const { token, user } = await signup('ava@example.com');
+		expect((await uploadAvatar('', await png('red'))).status).toBe(401);
+
+		const res = await uploadAvatar(token, await png('red'));
+		expect(res.status).toBe(200);
+		const body = await res.json();
+		expect(body.user.avatarVersion).toBeTypeOf('number');
+		expect(JSON.stringify(body)).not.toContain('"data"');
+
+		const image = await app.request(`/api/users/${user.id}/avatar`);
+		expect(image.status).toBe(200);
+		expect(image.headers.get('content-type')).toBe('image/webp');
+		const meta = await sharp(Buffer.from(await image.arrayBuffer())).metadata();
+		expect([meta.width, meta.height, meta.format]).toEqual([128, 128, 'webp']);
+
+		expect((await (await request('GET', '/api/auth/me', { token })).json()).user.avatarVersion).toBe(body.user.avatarVersion);
+
+		expect((await request('DELETE', '/api/users/me/avatar', { token })).status).toBe(200);
+		expect((await app.request(`/api/users/${user.id}/avatar`)).status).toBe(404);
+	});
+
+	it('rejects files that are not images', async () => {
+		const { token } = await signup('bad@example.com');
+		expect((await uploadAvatar(token, new TextEncoder().encode('hello'), 'text/plain')).status).toBe(400);
+		expect((await uploadAvatar(token, new TextEncoder().encode('not really a png'))).status).toBe(400);
+		expect((await app.request('/api/users/not-an-id/avatar')).status).toBe(400);
+		expect((await app.request(`/api/users/${new ObjectId().toHexString()}/avatar`)).status).toBe(404);
+	});
+
+	it('shows avatars in game lists and renames you in your games', async () => {
+		const { alice, id } = await startGame();
+		await uploadAvatar(alice.token, await png('blue'));
+		const lists = await (await request('GET', '/api/games', { token: alice.token })).json();
+		const me = lists.mine[0].players[0];
+		expect(me).toMatchObject({ userId: alice.user.id, displayName: 'Alice' });
+		expect(me.avatarVersion).toBeTypeOf('number');
+		expect(lists.mine[0].players[1].avatarVersion).toBeNull();
+
+		const renamed = await request('PATCH', '/api/users/me', { token: alice.token, body: { displayName: 'Captain A' } });
+		expect(renamed.status).toBe(200);
+		expect((await renamed.json()).user.displayName).toBe('Captain A');
+		const { game } = await (await request('GET', `/api/games/${id}`, { token: alice.token })).json();
+		expect(game.players[0].displayName).toBe('Captain A');
+		expect((await request('PATCH', '/api/users/me', { token: alice.token, body: { displayName: '  ' } })).status).toBe(400);
+	});
+});
+
 describe('games', () => {
 	it('requires login to create a game', async () => {
 		expect((await request('POST', '/api/games', { body: {} })).status).toBe(401);
@@ -145,7 +210,7 @@ describe('games', () => {
 		expect(JSON.parse(raw).game.players[0].board.ships).toEqual([]);
 		expect(JSON.parse(raw).game.players[1].board.ships).toEqual(bobsShips);
 		expect(raw).not.toContain('passwordHash');
-		expect(raw).not.toContain('userId');
+		expect(raw).not.toContain('alice@example.com');
 	});
 
 	it('handles join conflicts', async () => {
@@ -175,47 +240,49 @@ describe('games', () => {
 		const carol = await signup('carol@example.com');
 		const shoot = (token: string, body: unknown) => request('POST', `/api/games/${id}/shots`, { token, body });
 
-		expect((await shoot(bob.token, { x: 0, y: 0 })).status).toBe(409);
+		// The player who joined (Bob, seat 1) fires first.
+		expect((await shoot(alice.token, { x: 0, y: 0 })).status).toBe(409);
 		expect((await shoot(carol.token, { x: 0, y: 0 })).status).toBe(403);
-		expect((await shoot(alice.token, { x: 10, y: 0 })).status).toBe(400);
-		expect((await shoot(alice.token, { x: '1', y: 0 })).status).toBe(400);
+		expect((await shoot(bob.token, { x: 10, y: 0 })).status).toBe(400);
+		expect((await shoot(bob.token, { x: '1', y: 0 })).status).toBe(400);
 
-		const first = await shoot(alice.token, { x: 0, y: 0 });
+		const first = await shoot(bob.token, { x: 0, y: 0 });
 		expect(first.status).toBe(201);
 		const body = await first.json();
 		expect(['hit', 'miss']).toContain(body.shot.result);
-		expect(body.game.turn).toBe(1);
+		expect(body.game.turn).toBe(0);
 
-		expect((await shoot(alice.token, { x: 1, y: 1 })).status).toBe(409);
-		expect((await shoot(bob.token, { x: 5, y: 5 })).status).toBe(201);
-		expect((await shoot(alice.token, { x: 0, y: 0 })).status).toBe(409);
+		expect((await shoot(bob.token, { x: 1, y: 1 })).status).toBe(409);
+		expect((await shoot(alice.token, { x: 5, y: 5 })).status).toBe(201);
+		expect((await shoot(bob.token, { x: 0, y: 0 })).status).toBe(409);
 	});
 
 	it('plays to the end: reports sinks, picks the winner, and freezes the game', async () => {
 		const { alice, bob, id } = await startGame();
-		const bobsCells = (await boardOf(id, 1)).ships.flatMap(shipCells);
-		const aliceBoard: BattleshipBoard = await boardOf(id, 0);
-		const occupied = new Set(aliceBoard.ships.flatMap(shipCells).map((c) => `${c.x},${c.y}`));
-		const bobMisses: { x: number; y: number }[] = [];
-		for (let y = 0; y < 10; y++) for (let x = 0; x < 10; x++) if (!occupied.has(`${x},${y}`)) bobMisses.push({ x, y });
+		// Bob fires first and hits every one of Alice's ship cells; Alice only misses in between.
+		const aliceCells = (await boardOf(id, 0)).ships.flatMap(shipCells);
+		const bobBoard: BattleshipBoard = await boardOf(id, 1);
+		const occupied = new Set(bobBoard.ships.flatMap(shipCells).map((c) => `${c.x},${c.y}`));
+		const aliceMisses: { x: number; y: number }[] = [];
+		for (let y = 0; y < 10; y++) for (let x = 0; x < 10; x++) if (!occupied.has(`${x},${y}`)) aliceMisses.push({ x, y });
 
 		let last: any;
 		const sunk: string[] = [];
-		for (const [i, cell] of bobsCells.entries()) {
-			const res = await request('POST', `/api/games/${id}/shots`, { token: alice.token, body: cell });
+		for (const [i, cell] of aliceCells.entries()) {
+			const res = await request('POST', `/api/games/${id}/shots`, { token: bob.token, body: cell });
 			expect(res.status).toBe(201);
 			last = await res.json();
 			expect(last.shot.result).toBe('hit');
 			if (last.shot.sunk) sunk.push(last.shot.sunk);
-			if (i < bobsCells.length - 1) {
-				expect((await request('POST', `/api/games/${id}/shots`, { token: bob.token, body: bobMisses[i] })).status).toBe(201);
+			if (i < aliceCells.length - 1) {
+				expect((await request('POST', `/api/games/${id}/shots`, { token: alice.token, body: aliceMisses[i] })).status).toBe(201);
 			}
 		}
 		expect(sunk.sort()).toEqual(['battleship', 'carrier', 'cruiser', 'destroyer', 'submarine']);
 		expect(last.game.status).toBe('finished');
-		expect(last.game.winner).toBe(0);
+		expect(last.game.winner).toBe(1);
 
-		expect((await request('POST', `/api/games/${id}/shots`, { token: bob.token, body: bobMisses[20] })).status).toBe(409);
+		expect((await request('POST', `/api/games/${id}/shots`, { token: alice.token, body: aliceMisses[20] })).status).toBe(409);
 		const guest = await request('GET', `/api/games/${id}`);
 		expect(guest.status).toBe(200);
 		expect((await guest.json()).game.players[0].board.ships).toHaveLength(5);
@@ -227,13 +294,17 @@ describe('games', () => {
 		const { game } = await (await request('POST', '/api/games', { token: alice.token, body: {} })).json();
 		const joined = await request('POST', `/api/games/${game.id}/players`, { token: alice.token, body: { kind: 'ai' } });
 		expect(joined.status).toBe(201);
-		expect((await joined.json()).game).toMatchObject({ status: 'active', vsAi: true, turn: 0 });
+		// The AI joined, so it fires first, straight away.
+		const start = await joined.json();
+		expect(start.game).toMatchObject({ status: 'active', vsAi: true, turn: 0, moves: 1 });
+		expect(start.aiShot).toMatchObject({ by: 1 });
+		expect(start.game.players[0].board.shots).toHaveLength(1);
 
 		const res = await request('POST', `/api/games/${game.id}/shots`, { token: alice.token, body: { x: 4, y: 4 } });
 		const body = await res.json();
 		expect(body.aiShot).toMatchObject({ by: 1 });
 		expect(body.game.turn).toBe(0);
-		expect(body.game.players[0].board.shots).toHaveLength(1);
+		expect(body.game.players[0].board.shots).toHaveLength(2);
 
 		const bob = await signup('bob@example.com');
 		expect((await request('POST', `/api/games/${game.id}/players`, { token: bob.token, body: {} })).status).toBe(409);

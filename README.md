@@ -64,6 +64,7 @@ A validation error (400) also lists each problem:
 | `403` | Logged in, but not allowed (for example, viewing someone else's game in progress) |
 | `404` | Unknown game or route |
 | `409` | The request conflicts with the current state: duplicate email, not your turn, cell already fired at, game full or over |
+| `413` | Avatar upload larger than 2 MB |
 | `500` | Unexpected server error. The catch-all `onError` handler returns it without internal details |
 
 ## Data model
@@ -122,11 +123,11 @@ Lists games. Login is optional. Each list has at most 50 games, newest first.
 - `mine`: games you play in (empty for guests).
 - `finished`: the 10 most recently finished games. Anyone can view these.
 
-Each item is a summary: `{ id, status, vsAi, you, turn, winner, moves, players: [{ seat, kind, displayName }], updatedAt }`.
+Each item is a summary: `{ id, status, vsAi, you, turn, winner, moves, players: [{ seat, kind, displayName, userId, avatarVersion }], updatedAt }`.
 
 ### `POST /api/games` (auth)
 
-Creates a game. Both fleets are placed at random with `createRandomBoard`. You take seat `0`, and you fire first once someone joins.
+Creates a game. Both fleets are placed at random with `createRandomBoard`. You take seat `0`. **The player who joins (seat `1`) fires first**, because they are certainly online when the game starts.
 
 Body: `{}` or none.
 
@@ -146,8 +147,8 @@ Returns one game from the viewer's side:
     "moves": 12,
     "lastShot": { "by": 0, "x": 3, "y": 4, "result": "hit", "sunk": "destroyer" },
     "players": [
-      { "seat": 0, "kind": "human", "displayName": "Alice", "isYou": true,  "board": { /* everything */ } },
-      { "seat": 1, "kind": "human", "displayName": "Bob",   "isYou": false, "board": { /* shots + sunk ships only */ } }
+      { "seat": 0, "kind": "human", "displayName": "Alice", "userId": "…", "avatarVersion": 1764600000000, "isYou": true,  "board": { /* everything */ } },
+      { "seat": 1, "kind": "human", "displayName": "Bob",   "userId": "…", "avatarVersion": null,          "isYou": false, "board": { /* shots + sunk ships only */ } }
     ],
     "createdAt": "…", "updatedAt": "…", "finishedAt": null
   }
@@ -170,7 +171,9 @@ Fills the open seat, which starts the game.
 
 Body: `{ "kind": "human" }` (the default) to join as yourself, or `{ "kind": "ai" }` to let the creator play the computer. Nobody else can join an AI game.
 
-→ `201 { game }` · `400` · `401` · `403` someone other than the creator tried to add the AI · `404` · `409` the game already has two players, or you tried to join your own game
+The joiner fires first. When the AI joins, it takes its opening shot in the same request, so the creator can fire straight away.
+
+→ `201 { game, aiShot }` (`aiShot` is `null` unless the AI joined) · `400` · `401` · `403` someone other than the creator tried to add the AI · `404` · `409` the game already has two players, or you tried to join your own game
 
 ### `POST /api/games/:id/shots` (auth)
 
@@ -193,6 +196,34 @@ In an AI game, the computer fires back in the same request. Its logic is in `src
 
 → `201 { shot, aiShot, game }`. `shot` is `{ by, x, y, result: "hit" | "miss", sunk: shipType | null }`, and `aiShot` has the same shape, or is `null` in a game between two people.
 
+### `PATCH /api/users/me` (auth)
+
+Changes your display name. The name also changes in every game you have played.
+
+Body: `{ "displayName": string (1–30) }`
+
+→ `200 { user }` · `400` · `401`
+
+### `PUT /api/users/me/avatar` (auth)
+
+Uploads or replaces your avatar. Send it as `multipart/form-data` with one file field named `avatar`. The file must be a PNG, JPEG, WebP, or GIF of at most 2 MB.
+
+The server re-encodes the image with [sharp](https://sharp.pixelplumbing.com): it rotates it upright, crops a centred square, resizes it to 128 × 128, and saves it as WebP. That also removes metadata such as GPS location, and rejects files that aren't really images. The result is stored in the `users` collection.
+
+→ `200 { user }` · `400` (not an image) · `401` · `413` (too large)
+
+### `DELETE /api/users/me/avatar` (auth)
+
+→ `200 { user }` · `401`
+
+### `GET /api/users/:id/avatar`
+
+Returns the avatar image (`image/webp`). It is public, like a display name, so game lists can show it.
+
+→ `200` image · `400` malformed id · `404` no avatar
+
+`user` (from any endpoint) includes `avatarVersion`, the time of the last avatar change in milliseconds, or `null`. Clients add it to the image URL, so a new avatar never comes from a stale cache.
+
 ### `GET /health`
 
 → `200 { ok: true }`. Render uses this for its health check.
@@ -208,7 +239,7 @@ src/
   view.ts         builds API responses from database documents, hiding unsunk ships
   ai.ts           the AI opponent
   db.ts           collections and indexes
-  routes/         auth.ts, games.ts
+  routes/         auth.ts, games.ts, users.ts (profile and avatars)
 test/             endpoint tests (in-memory MongoDB) and AI tests
 scripts/          dev-memory.ts
 ```
