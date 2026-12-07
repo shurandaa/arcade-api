@@ -84,6 +84,12 @@ export interface AppDeps {
 	random?: Rng;
 	bcryptRounds?: number;
 	sessionDays?: number;
+	/** Signs socket tickets. Without one, a random secret is made at startup. */
+	ticketSecret?: string;
+	/** How long a disconnected player of The Mind has to come back (default 30 s). */
+	dropAfterMs?: number;
+	/** Pause after a cleared level in The Mind (default 3 s). */
+	levelPauseMs?: number;
 }
 
 export interface AppEnv {

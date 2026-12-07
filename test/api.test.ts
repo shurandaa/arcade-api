@@ -11,7 +11,7 @@ type JsonResponse = Omit<Response, 'json'> & { json(): Promise<any> };
 let mongo: MongoMemoryServer;
 let client: MongoClient;
 let db: Db;
-let app: ReturnType<typeof createApp>;
+let app: ReturnType<typeof createApp>['app'];
 
 beforeAll(async () => {
 	mongo = await MongoMemoryServer.create();
@@ -27,7 +27,7 @@ afterAll(async () => {
 beforeEach(async () => {
 	await db.dropDatabase();
 	await ensureIndexes(db);
-	app = createApp({ db, bcryptRounds: 4, random: createSeededRng('tests') });
+	app = createApp({ db, bcryptRounds: 4, random: createSeededRng('tests') }).app;
 });
 
 const request = (method: string, path: string, { token, body }: { token?: string; body?: unknown } = {}) =>

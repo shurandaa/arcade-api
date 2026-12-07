@@ -13,3 +13,5 @@ services:
         sync: false
       - key: MONGODB_DB
         value: arcade
+      - key: TICKET_SECRET
+        generateValue: true

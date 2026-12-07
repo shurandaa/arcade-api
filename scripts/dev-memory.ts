@@ -12,6 +12,8 @@ import { connect } from '../src/db.js';
 const mongo = await MongoMemoryServer.create();
 const { db } = await connect(mongo.getUri(), 'arcade');
 const port = Number(process.env.PORT) || 3000;
-serve({ fetch: createApp({ db, log: true, bcryptRounds: 10 }).fetch, port }, (info) => {
+const { app, injectWebSocket } = createApp({ db, log: true, bcryptRounds: 10, ticketSecret: process.env.TICKET_SECRET });
+const server = serve({ fetch: app.fetch, port }, (info) => {
 	console.log(`arcade-api (in-memory MongoDB) listening on http://localhost:${info.port}`);
 });
+injectWebSocket(server);

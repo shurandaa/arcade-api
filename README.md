@@ -1,6 +1,6 @@
 # arcade-api
 
-The backend for [The Arcade](https://github.com/shurandaa/arcade)'s Battleship game. It is built with [Hono](https://hono.dev) on Node and stores data in MongoDB. The game rules come from [`@shurandaa/arcade-core`](https://www.npmjs.com/package/@shurandaa/arcade-core).
+The backend for [The Arcade](https://github.com/shurandaa/arcade)'s Battleship game and its live game of The Mind. It is built with [Hono](https://hono.dev) on Node and stores data in MongoDB. The game rules come from [`@shurandaa/arcade-core`](https://www.npmjs.com/package/@shurandaa/arcade-core).
 
 The server is the only authority on ship positions, turns, hits and misses, the winner, and user accounts. Only the SvelteKit server calls this API. Browsers never call it directly.
 
@@ -30,6 +30,7 @@ You can also run it without a database. `npm run dev:memory` starts a temporary 
 | `MONGODB_DB` | no | Database name (default `arcade`) |
 | `PORT` | no | Port to listen on (default `3000`; Render sets this itself) |
 | `BCRYPT_ROUNDS` | no | bcrypt cost factor (default `12`) |
+| `TICKET_SECRET` | yes in production | Signs WebSocket tickets for The Mind. Any long random string (`openssl rand -hex 32`). Without it a random one is made at startup. |
 
 Secrets live only in `.env` locally and in Render's Environment settings. `.env` is git-ignored.
 
@@ -228,6 +229,47 @@ Returns the avatar image (`image/webp`). It is public, like a display name, so g
 
 → `200 { ok: true }`. Render uses this for its health check.
 
+## The Mind (live, over WebSockets)
+
+The Mind is a cooperative card game for 2 to 4 players. Its rules come from `@shurandaa/arcade-core` (1.3.0 and later), and all of its server code is in `src/mind/`.
+
+### Rules this server enforces
+
+- On level N each player gets N cards from 1 to 100. There are **4 levels**, which keeps a demo short.
+- The team starts with **one life per player**. There are no throwing stars or bonus lives.
+- There are no turns. Anyone can play their lowest card at any time. If a lower card is still in anyone's hand, all such cards are discarded and the team loses **one** life (one per play, however many cards).
+- A cleared level pauses for 3 seconds, then the next level is dealt automatically. The game is won after level 4 and lost when the lives reach 0.
+- A game starts when someone in the room presses Start and at least **2 players are online**. Players who are offline at that moment are left out.
+
+### Rooms, presence and reconnecting
+
+1. `POST /api/mind/rooms` creates a room with a six-character code, and the creator joins it.
+2. `POST /api/mind/rooms/:id/join` joins by link. It answers **404** for an unknown code and **409** once the game has started or the room is full (4 players). Someone already in the room can always come back.
+3. `POST /api/mind/tickets` returns a signed ticket that expires in **30 seconds**. The SvelteKit server asks for it with the user's session and passes it to the browser.
+4. The browser opens `ws(s)://<api>/ws/mind` and sends `join` with the ticket as its first message. Without a valid `join` within 10 seconds, the socket is closed.
+
+Rooms in progress live in memory (`rooms.ts`). Each player has at most one socket. A second tab takes over and the first is closed with code `4000`.
+
+**When someone disconnects** (a closed tab is noticed right away; a dead connection is noticed by a ping every 15 seconds), everyone sees them as offline, with a countdown. If they come back within **30 seconds**, they get the whole room again, including their own cards. Otherwise they are dropped and their cards leave with them, so the game never waits for anyone. With fewer than 2 players left, the game ends as `abandoned`.
+
+**Two plays at once:** the room's methods never `await`, and Node runs one socket message at a time, so the first play to arrive is applied first and the second is checked against the new state. A `play` message carries the card the player saw as their lowest. If that card was just discarded, the play is rejected instead of playing a card they didn't choose.
+
+Finished games are saved to the `mind_games` collection (retried up to 3 times), so a restart loses only games in progress. `GET /api/mind/games/:id` returns a finished game, and `GET /api/mind/rooms` lists rooms still waiting for players.
+
+### Messages
+
+Every message is JSON `{ "type": ..., "payload": ... }`. The types are `ClientMessage` and `ServerMessage` from `@shurandaa/arcade-core`, and both this API and the SvelteKit app import them instead of redefining them.
+
+| Direction | `type` | `payload` |
+| --- | --- | --- |
+| client → server | `join` | `{ "roomId": "3fa9c1", "ticket": "..." }` |
+| client → server | `start` | `{}` |
+| client → server | `play` | `{ "card": 17 }` |
+| server → client | `room` | The room as this player may see it: their own `hand`, and for everyone else only `cardCount`, `connected` and `dropAt` |
+| server → client | `error` | `{ "code": "cannot-play", "message": "17 is not your lowest card any more" }` |
+
+Every incoming message is checked with `parseClientMessage`. Then the room decides whether the move is allowed (`room.ts`), so a client can't claim anything the rules don't allow. The server sends a fresh `room` to every player after each change, and each player's copy is built separately by `toRoomView` (`view.ts`).
+
 ## Project layout
 
 ```
@@ -240,6 +282,8 @@ src/
   ai.ts           the AI opponent
   db.ts           collections and indexes
   routes/         auth.ts, games.ts, users.ts (profile and avatars)
+  mind/           The Mind: index.ts wires it up; routes.ts (HTTP), socket.ts (WebSocket),
+                  ticket.ts, room.ts (one room's state and rules), rooms.ts, view.ts, store.ts
 test/             endpoint tests (in-memory MongoDB) and AI tests
 scripts/          dev-memory.ts
 ```
@@ -251,6 +295,6 @@ scripts/          dev-memory.ts
 - **Build command:** `npm ci && npm run build`
 - **Start command:** `npm start`
 - **Health check path:** `/health`
-- **Environment:** `MONGODB_URI` (for example a free MongoDB Atlas cluster that allows Render's IPs, or `0.0.0.0/0`), and optionally `MONGODB_DB`.
+- **Environment:** `MONGODB_URI` (for example a free MongoDB Atlas cluster that allows Render's IPs, or `0.0.0.0/0`), `TICKET_SECRET`, and optionally `MONGODB_DB`.
 
 Free Render services go to sleep when idle, so the first request afterwards can take up to a minute.
